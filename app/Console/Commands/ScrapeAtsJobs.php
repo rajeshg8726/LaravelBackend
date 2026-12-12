@@ -5,18 +5,47 @@ namespace App\Console\Commands;
 use Illuminate\Console\Command;
 use App\Models\Jobs;
 use App\Services\GeminiParserService;
+use App\Services\JobVerificationService;
+use App\Services\RemoteWorkClassifier;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Str;
 
 class ScrapeAtsJobs extends Command
 {
-    protected $signature = 'jobs:scrape-ats';
-    protected $description = 'Scrape early career tech jobs from Greenhouse/Lever and parse via Groq API';
+    protected $signature = 'jobs:scrape-ats
+                            {--max-greenhouse=6 : How many Greenhouse jobs to add this run}
+                            {--max-lever=6 : How many Lever jobs to add this run}
+                            {--max-years=3 : Reject roles demanding more than this many years}
+                            {--remote-only : Only accept globally-remote roles (outside India)}
+                            {--remote-share=0.85 : Share of each quota reserved for globally-remote roles}';
 
-    public function handle(GeminiParserService $parser)
-    {
+    protected $description = 'Scrape 0-3 yr outside-India (remote-first) tech and technical support jobs from Greenhouse/Lever';
+
+    private JobVerificationService $verifier;
+    private RemoteWorkClassifier $remoteClassifier;
+
+    /** Maximum years of experience a posting may demand. */
+    private int $maxYears = 3;
+
+    /** Cached lookup maps for LocationCat and Roles IDs. */
+    private array $locationIdCache = [];
+    private array $roleIdCache = [];
+
+    public function handle(
+        GeminiParserService $parser,
+        JobVerificationService $verifier,
+        RemoteWorkClassifier $remoteClassifier
+    ) {
+        $this->verifier = $verifier;
+        $this->remoteClassifier = $remoteClassifier;
+        $this->maxYears = max(0, (int) $this->option('max-years'));
+
         $this->info('Starting ATS Job Scraper...');
+        $this->line("  Experience ceiling: 0-{$this->maxYears} years (intern / fresher / entry-level)");
+        $this->line($this->option('remote-only')
+            ? '  Mode: globally-remote roles only (outside India)'
+            : '  Mode: remote-first outside India (majority globally-remote + outside-India remainder)');
 
         $greenhouseBoards = [
             '1047games', '10beauty', '2k', '2kvegas', '31stunion', '5minlab', '66degrees', '6sense',
@@ -140,10 +169,18 @@ class ScrapeAtsJobs extends Command
         shuffle($greenhouseBoards);
         shuffle($leverBoards);
 
-        // ── Quota: India-first strategy ────────────────────────────────
-        // 70% India + 30% Remote/Global = ensures mostly relevant jobs for Indian users
-        $maxGreenhouse = 3;
-        $maxLever = 3;
+        /*
+         * ── Quota: globally-remote first, outside India only ───────────
+         *
+         * Pass 1 targets globally-remote roles (remote_global, outside India)
+         * as the majority share (--remote-share, default 85%).
+         * Pass 2 targets outside-India roles (never India) for the remainder,
+         * and is skipped entirely when --remote-only is set.
+         */
+        $maxGreenhouse = (int) $this->option('max-greenhouse');
+        $maxLever      = (int) $this->option('max-lever');
+        $remoteOnly    = (bool) $this->option('remote-only');
+
         $greenhouseAdded = 0;
         $leverAdded = 0;
         $totalAdded = 0;
@@ -155,20 +192,22 @@ class ScrapeAtsJobs extends Command
         // ═══════════════════════════════════════════════════════════════
         // GREENHOUSE SCRAPING
         // ═══════════════════════════════════════════════════════════════
-        // PASS 1: India-only jobs (fill up to 70% of quota)
-        // PASS 2: Remote/Global jobs (fill remaining quota)
-        $indiaQuotaGH = (int) ceil($maxGreenhouse * 0.7); // 6 India jobs
-        $remoteQuotaGH = $maxGreenhouse - $indiaQuotaGH;   // 2 Remote jobs
-        $indiaAddedGH = 0;
+        [$remoteQuotaGH, $outsideIndiaQuotaGH] = $this->splitQuota($maxGreenhouse, $remoteOnly);
+        $outsideAddedGH = 0;
         $remoteAddedGH = 0;
 
+        $this->line("  Greenhouse quota: {$remoteQuotaGH} remote-global + {$outsideIndiaQuotaGH} outside-India");
+
         foreach ([1, 2] as $pass) {
+            if ($pass === 2 && $outsideIndiaQuotaGH === 0) {
+                break;
+            }
+
             foreach ($greenhouseBoards as $board) {
                 if ($greenhouseAdded >= $maxGreenhouse) break;
-                if ($pass === 1 && $indiaAddedGH >= $indiaQuotaGH) break;
-                if ($pass === 2 && $remoteAddedGH >= $remoteQuotaGH) break;
+                if ($pass === 1 && $remoteAddedGH >= $remoteQuotaGH) break;
+                if ($pass === 2 && $outsideAddedGH >= $outsideIndiaQuotaGH) break;
 
-                // Skip boards already processed today
                 if (in_array("gh_{$board}", $processedBoards)) {
                     continue;
                 }
@@ -191,53 +230,19 @@ class ScrapeAtsJobs extends Command
 
                 foreach ($jobs as $job) {
                     if ($greenhouseAdded >= $maxGreenhouse) break;
-                    if ($pass === 1 && $indiaAddedGH >= $indiaQuotaGH) break;
-                    if ($pass === 2 && $remoteAddedGH >= $remoteQuotaGH) break;
+                    if ($pass === 1 && $remoteAddedGH >= $remoteQuotaGH) break;
+                    if ($pass === 2 && $outsideAddedGH >= $outsideIndiaQuotaGH) break;
 
-                    $title = strtolower($job['title']);
-                    $location = $job['location']['name'] ?? 'Remote';
+                    $jobTitle = $job['title'] ?? '';
+                    $location = $job['location']['name'] ?? '';
+                    $jobUrl   = $job['absolute_url'] ?? '';
 
-                    // ── Location Filter: Pass 1 = India ONLY, Pass 2 = Remote/Global ONLY ──
-                    $isIndia = $this->isLocationInIndia($location);
-                    if ($pass === 1 && !$isIndia) continue;
-                    if ($pass === 2 && $isIndia) continue; // Already handled in pass 1
-                    if ($pass === 2 && !$this->isRemoteOrGlobal($location)) continue;
-
-                    // ── Filter: Must be a technical/software role ──
-                    if (!$this->isTechnicalSoftwareRole($job['title'])) {
+                    if (!$this->passesPreliminaryFilters($jobTitle, $location, $jobUrl, $board, $pass)) {
                         continue;
                     }
 
-                    // ── Early Skip: Senior/Leadership titles (saves API calls) ──
+                    $this->info("Parsing matching job: {$jobTitle} ({$location})");
 
-                    if (preg_match('/\b(senior|sr\\.|staff|principal|lead|manager|director|vp|avp|head of|architect|distinguished|fellow)\b/i', $title)) {
-
-                        $this->line("   -> Skipped (title): '{$job['title']}' is senior/leadership.");
-
-                        continue;
-
-                    }
-
-
-
-                    // ── Duplicate check by joblink ──
-                    if (Jobs::withoutGlobalScope('published')->where('joblink', $job['absolute_url'])->exists()) {
-                        continue;
-                    }
-
-                    // ── Duplicate check by role + company combo ──
-                    if (Jobs::withoutGlobalScope('published')
-                        ->where('role', $job['title'])
-                        ->where('title', $board)
-                        ->exists()
-                    ) {
-                        $this->line("   -> Skipped: Duplicate role+company combo.");
-                        continue;
-                    }
-
-                    $this->info("Parsing matching job: {$job['title']} ({$location})");
-
-                    // Fetch full job details
                     try {
                         $detailRes = Http::timeout(15)->get("https://boards-api.greenhouse.io/v1/boards/{$board}/jobs/{$job['id']}");
                     } catch (\Exception $e) {
@@ -251,62 +256,21 @@ class ScrapeAtsJobs extends Command
                     }
 
                     $contentHtml = $detailRes->json('content') ?? '';
-                    if (empty($contentHtml)) continue;
-
-                    // ── Extract experience requirement (don't filter, just detect) ──
-                    $experienceYears = $this->extractExperienceYears($contentHtml);
-
-                    // ── Call AI (Gemini/Groq) to parse ──
-                    $parsedFields = $parser->parseJobDescription($contentHtml, $job['title'], $location);
-
-                    $this->line("   -> Sleeping 4s for API rate limits...");
-                    sleep(4);
-
-                    if ($parsedFields === null) {
-                        $this->warn("   -> AI parsing failed for: {$job['title']}");
+                    $stored = $this->evaluateAndStoreJob($jobTitle, $location, $jobUrl, $contentHtml, $pass, $parser);
+                    if ($stored === null) {
                         continue;
                     }
-
-                    // ── Determine experience level and batches field ──
-                    $expCategory = $this->classifyExperienceLevel($title, $parsedFields, $experienceYears);
-                    $batchesField = $this->buildBatchesField($parsedFields, $expCategory, $experienceYears);
-
-                    // ── Skip experienced (5+ years) roles — only keep intern, fresher, mid-level ──
-                    if ($expCategory === 'experienced') {
-                        $yrsDisplay = $experienceYears !== null ? "{$experienceYears}+" : 'title-based';
-                        $this->line("   -> Skipped: Classified as 'experienced' ({$yrsDisplay} yrs). Only intern/fresher/mid-level allowed.");
-                        continue;
-                    }
-
-                    $jobtypeValue = $parsedFields['companyType'] ?? null;
-                    $jobtypeId = $this->getCompanyTypeId($jobtypeValue);
-                    $locationId = $this->getLocationId($location);
-                    $expLevelId = $this->getExpLevelId($expCategory, $experienceYears);
-
-                    Jobs::create([
-                        'title' => $parsedFields['seoTitle'] ?? $job['title'],
-                        'role' => $job['title'],
-                        'location' => $location,
-                        'joblink' => $job['absolute_url'],
-                        'description' => $parsedFields['jobDescription'] ?? strip_tags($contentHtml),
-                        'rolesAndResponsibilities' => $parsedFields['rolesAndResponsibilities'] ?? null,
-                        'requirements' => $parsedFields['requirements'] ?? null,
-                        'niceToHave' => $parsedFields['niceToHave'] ?? null,
-                        'eligibility' => $parsedFields['eligibility'] ?? null,
-                        'pay' => $parsedFields['estimatedPayRange'] ?? null,
-                        'batches' => $batchesField,
-                        'status' => 'draft',
-                        'jobtype' => $jobtypeId,
-                        'jobbycity' => $locationId,
-                        'jobexplevel' => $expLevelId,
-                    ]);
 
                     $greenhouseAdded++;
                     $totalAdded++;
-                    if ($isIndia) $indiaAddedGH++; else $remoteAddedGH++;
-                    $this->info("✓ Added Greenhouse Draft ({$totalAdded}/6) [{$expCategory}] - {$job['title']} [{$location}]");
+                    if ($pass === 1) {
+                        $remoteAddedGH++;
+                    } else {
+                        $outsideAddedGH++;
+                    }
 
-                    // Mark board as processed after it produces a job
+                    $this->info("✓ Added Greenhouse Draft ({$greenhouseAdded}/{$maxGreenhouse}) [{$stored['expCategory']}] [{$stored['workMode']}] - {$jobTitle} [{$location}]");
+
                     if (!in_array("gh_{$board}", $processedBoards)) {
                         $processedBoards[] = "gh_{$board}";
                         Cache::put($cacheKey, $processedBoards, now()->endOfDay());
@@ -318,18 +282,22 @@ class ScrapeAtsJobs extends Command
         // ═══════════════════════════════════════════════════════════════
         // LEVER SCRAPING
         // ═══════════════════════════════════════════════════════════════
-        $indiaQuotaLV = (int) ceil($maxLever * 0.7); // 3 India jobs
-        $remoteQuotaLV = $maxLever - $indiaQuotaLV;   // 1 Remote job
-        $indiaAddedLV = 0;
+        [$remoteQuotaLV, $outsideIndiaQuotaLV] = $this->splitQuota($maxLever, $remoteOnly);
+        $outsideAddedLV = 0;
         $remoteAddedLV = 0;
 
+        $this->line("  Lever quota: {$remoteQuotaLV} remote-global + {$outsideIndiaQuotaLV} outside-India");
+
         foreach ([1, 2] as $pass) {
+            if ($pass === 2 && $outsideIndiaQuotaLV === 0) {
+                break;
+            }
+
             foreach ($leverBoards as $board) {
                 if ($leverAdded >= $maxLever) break;
-                if ($pass === 1 && $indiaAddedLV >= $indiaQuotaLV) break;
-                if ($pass === 2 && $remoteAddedLV >= $remoteQuotaLV) break;
+                if ($pass === 1 && $remoteAddedLV >= $remoteQuotaLV) break;
+                if ($pass === 2 && $outsideAddedLV >= $outsideIndiaQuotaLV) break;
 
-                // Skip boards already processed today
                 if (in_array("lv_{$board}", $processedBoards)) {
                     continue;
                 }
@@ -352,53 +320,19 @@ class ScrapeAtsJobs extends Command
 
                 foreach ($jobs as $job) {
                     if ($leverAdded >= $maxLever) break;
-                    if ($pass === 1 && $indiaAddedLV >= $indiaQuotaLV) break;
-                    if ($pass === 2 && $remoteAddedLV >= $remoteQuotaLV) break;
+                    if ($pass === 1 && $remoteAddedLV >= $remoteQuotaLV) break;
+                    if ($pass === 2 && $outsideAddedLV >= $outsideIndiaQuotaLV) break;
 
-                    $title = strtolower($job['text'] ?? '');
-                    $location = $job['categories']['location'] ?? 'Remote';
+                    $jobTitle = $job['text'] ?? '';
+                    $location = $job['categories']['location'] ?? '';
+                    $jobUrl   = $job['hostedUrl'] ?? '';
 
-                    // ── Location Filter: Pass 1 = India ONLY, Pass 2 = Remote/Global ONLY ──
-                    $isIndia = $this->isLocationInIndia($location);
-                    if ($pass === 1 && !$isIndia) continue;
-                    if ($pass === 2 && $isIndia) continue;
-                    if ($pass === 2 && !$this->isRemoteOrGlobal($location)) continue;
-
-                    // ── Filter: Must be a technical/software role ──
-                    if (!$this->isTechnicalSoftwareRole($job['text'] ?? '')) {
+                    if (!$this->passesPreliminaryFilters($jobTitle, $location, $jobUrl, $board, $pass)) {
                         continue;
                     }
 
-                    // ── Early Skip: Senior/Leadership titles (saves API calls) ──
+                    $this->info("Parsing matching Lever job: {$jobTitle} ({$location})");
 
-                    if (preg_match('/\b(senior|sr\\.|staff|principal|lead|manager|director|vp|avp|head of|architect|distinguished|fellow)\b/i', $title)) {
-
-                        $this->line("   -> Skipped (title): '{$job['text']}' is senior/leadership.");
-
-                        continue;
-
-                    }
-
-
-
-                    // ── Duplicate check by joblink ──
-                    if (Jobs::withoutGlobalScope('published')->where('joblink', $job['hostedUrl'])->exists()) {
-                        continue;
-                    }
-
-                    // ── Duplicate check by role + company combo ──
-                    if (Jobs::withoutGlobalScope('published')
-                        ->where('role', $job['text'])
-                        ->where('title', $board)
-                        ->exists()
-                    ) {
-                        $this->line("   -> Skipped: Duplicate role+company combo.");
-                        continue;
-                    }
-
-                    $this->info("Parsing matching Lever job: {$job['text']} ({$location})");
-
-                    // Build content: prefer plain text, append lists
                     $contentHtml = $job['descriptionPlain'] ?? $job['description'] ?? '';
                     if (isset($job['lists']) && is_array($job['lists'])) {
                         foreach ($job['lists'] as $list) {
@@ -410,62 +344,21 @@ class ScrapeAtsJobs extends Command
                         }
                     }
 
-                    if (empty($contentHtml)) continue;
-
-                    // ── Extract experience requirement (don't filter, just detect) ──
-                    $experienceYears = $this->extractExperienceYears($contentHtml);
-
-                    // ── Call AI (Gemini/Groq) to parse ──
-                    $parsedFields = $parser->parseJobDescription($contentHtml, $job['text'], $location);
-
-                    $this->line("   -> Sleeping 4s for API rate limits...");
-                    sleep(4);
-
-                    if ($parsedFields === null) {
-                        $this->warn("   -> AI parsing failed for: {$job['text']}");
+                    $stored = $this->evaluateAndStoreJob($jobTitle, $location, $jobUrl, $contentHtml, $pass, $parser);
+                    if ($stored === null) {
                         continue;
                     }
-
-                    // ── Determine experience level and batches field ──
-                    $expCategory = $this->classifyExperienceLevel($title, $parsedFields, $experienceYears);
-                    $batchesField = $this->buildBatchesField($parsedFields, $expCategory, $experienceYears);
-
-                    // ── Skip experienced (5+ years) roles — only keep intern, fresher, mid-level ──
-                    if ($expCategory === 'experienced') {
-                        $yrsDisplay = $experienceYears !== null ? "{$experienceYears}+" : 'title-based';
-                        $this->line("   -> Skipped: Classified as 'experienced' ({$yrsDisplay} yrs). Only intern/fresher/mid-level allowed.");
-                        continue;
-                    }
-
-                    $jobtypeValue = $parsedFields['companyType'] ?? null;
-                    $jobtypeId = $this->getCompanyTypeId($jobtypeValue);
-                    $locationId = $this->getLocationId($location);
-                    $expLevelId = $this->getExpLevelId($expCategory, $experienceYears);
-
-                    Jobs::create([
-                        'title' => $parsedFields['seoTitle'] ?? $job['text'],
-                        'role' => $job['text'],
-                        'location' => $location,
-                        'joblink' => $job['hostedUrl'],
-                        'description' => $parsedFields['jobDescription'] ?? strip_tags($contentHtml),
-                        'rolesAndResponsibilities' => $parsedFields['rolesAndResponsibilities'] ?? null,
-                        'requirements' => $parsedFields['requirements'] ?? null,
-                        'niceToHave' => $parsedFields['niceToHave'] ?? null,
-                        'eligibility' => $parsedFields['eligibility'] ?? null,
-                        'pay' => $parsedFields['estimatedPayRange'] ?? null,
-                        'batches' => $batchesField,
-                        'status' => 'draft',
-                        'jobtype' => $jobtypeId,
-                        'jobbycity' => $locationId,
-                        'jobexplevel' => $expLevelId,
-                    ]);
 
                     $leverAdded++;
                     $totalAdded++;
-                    if ($isIndia) $indiaAddedLV++; else $remoteAddedLV++;
-                    $this->info("✓ Added Lever Draft ({$totalAdded}/12) [{$expCategory}] - {$job['text']} [{$location}]");
+                    if ($pass === 1) {
+                        $remoteAddedLV++;
+                    } else {
+                        $outsideAddedLV++;
+                    }
 
-                    // Mark board as processed after it produces a job
+                    $this->info("✓ Added Lever Draft ({$leverAdded}/{$maxLever}) [{$stored['expCategory']}] [{$stored['workMode']}] - {$jobTitle} [{$location}]");
+
                     if (!in_array("lv_{$board}", $processedBoards)) {
                         $processedBoards[] = "lv_{$board}";
                         Cache::put($cacheKey, $processedBoards, now()->endOfDay());
@@ -474,147 +367,524 @@ class ScrapeAtsJobs extends Command
             }
         }
 
-        $indiaTotal = $indiaAddedGH + $indiaAddedLV;
+        $outsideIndiaTotal = $outsideAddedGH + $outsideAddedLV;
         $remoteTotal = $remoteAddedGH + $remoteAddedLV;
         $this->info("═══════════════════════════════════════════════");
         $this->info("Scraping complete. Added {$totalAdded} new jobs (Greenhouse: {$greenhouseAdded}, Lever: {$leverAdded}).");
-        $this->info("India: {$indiaTotal} | Remote/Global: {$remoteTotal} | Boards processed today: " . count($processedBoards));
+        $this->info("Remote/Global: {$remoteTotal} | Outside-India: {$outsideIndiaTotal} | Boards processed today: " . count($processedBoards));
         return Command::SUCCESS;
     }
 
     /**
-     * Determines if a job title is a technical/software role.
-     * Uses a strict blacklist + whitelist approach.
+     * Runs cheap pre-detail filters (location outside India, remote pass,
+     * eligible tech/support role, non-senior title, and duplicate checks).
      */
-    private function isTechnicalSoftwareRole(string $title): bool
+    public function passesPreliminaryFilters(
+        string $jobTitle,
+        string $location,
+        string $jobUrl,
+        string $board,
+        int $pass
+    ): bool {
+        if ($jobTitle === '' || $jobUrl === '') {
+            return false;
+        }
+
+        if (!$this->shouldAcceptLocationForPass($location, $pass)) {
+            return false;
+        }
+
+        if (!$this->isTechnicalSoftwareRole($jobTitle)) {
+            return false;
+        }
+
+        if ($this->isSeniorTitle($jobTitle)) {
+            $this->line("   -> Skipped (title): '{$jobTitle}' is senior/leadership.");
+            return false;
+        }
+
+        if (Jobs::withoutGlobalScope('published')->where('joblink', $jobUrl)->exists()) {
+            return false;
+        }
+
+        if (Jobs::withoutGlobalScope('published')
+            ->where('role', $jobTitle)
+            ->where('title', $board)
+            ->exists()
+        ) {
+            $this->line("   -> Skipped: Duplicate role+company combo.");
+            return false;
+        }
+
+        return true;
+    }
+
+    private function classifier(): RemoteWorkClassifier
+    {
+        return $this->remoteClassifier ??= new RemoteWorkClassifier();
+    }
+
+    /**
+     * Checks whether a location string qualifies for the given scraping pass.
+     * Both passes strictly exclude India.
+     */
+    public function shouldAcceptLocationForPass(string $location, int $pass): bool
+    {
+        $trimmed = trim($location);
+        if ($trimmed === '') {
+            return false;
+        }
+
+        // Never scrape jobs located in India.
+        if ($this->isLocationInIndia($trimmed)) {
+            return false;
+        }
+
+        $classification = $this->classifier()->classify($trimmed);
+        $mode = $classification['work_mode'];
+
+        if ($classification['remote_restriction'] === 'India') {
+            return false;
+        }
+
+        if ($pass === 1) {
+            return $mode === RemoteWorkClassifier::MODE_REMOTE_GLOBAL;
+        }
+
+        // Pass 2: outside India, non-global (remote-restricted outside India or onsite outside India).
+        return $mode !== RemoteWorkClassifier::MODE_REMOTE_GLOBAL;
+    }
+
+    /**
+     * Evaluates description-level remote/India and 0-3 yr experience rules.
+     *
+     * @return array{accept:bool, reason:?string, remote:array{work_mode:string,remote_restriction:?string}, experienceYears:?int}
+     */
+    public function evaluateDescriptionEligibility(string $location, string $contentHtml, int $pass): array
+    {
+        $remote = $this->classifier()->classify($location, $contentHtml);
+
+        if ($remote['remote_restriction'] === 'India' || $this->isIndiaFocusedDescription($contentHtml)) {
+            return ['accept' => false, 'reason' => 'restricted to or based in India', 'remote' => $remote, 'experienceYears' => null];
+        }
+
+        if ($pass === 1 && $remote['work_mode'] !== RemoteWorkClassifier::MODE_REMOTE_GLOBAL) {
+            $region = $remote['remote_restriction'] ?? 'a specific region';
+            return ['accept' => false, 'reason' => "remote but restricted to {$region}", 'remote' => $remote, 'experienceYears' => null];
+        }
+
+        $expAnalysis = $this->analyzeExperienceRequirement($contentHtml);
+        if ($expAnalysis['reject']) {
+            return ['accept' => false, 'reason' => $expAnalysis['reason'], 'remote' => $remote, 'experienceYears' => $expAnalysis['years']];
+        }
+
+        return [
+            'accept'          => true,
+            'reason'          => null,
+            'remote'          => $remote,
+            'experienceYears' => $expAnalysis['years'],
+        ];
+    }
+
+    /**
+     * Validates full job description details (remote eligibility, 0-3 yrs experience),
+     * parses with AI, and persists a draft Job record.
+     *
+     * @return array{expCategory:string, workMode:string}|null
+     */
+    private function evaluateAndStoreJob(
+        string $jobTitle,
+        string $location,
+        string $jobUrl,
+        string $contentHtml,
+        int $pass,
+        GeminiParserService $parser
+    ): ?array {
+        if (empty(trim($contentHtml))) {
+            return null;
+        }
+
+        $eligibility = $this->evaluateDescriptionEligibility($location, $contentHtml, $pass);
+        if (!$eligibility['accept']) {
+            $this->line("   -> Skipped: {$eligibility['reason']}.");
+            return null;
+        }
+
+        $remote = $eligibility['remote'];
+        $experienceYears = $eligibility['experienceYears'];
+
+        $parsedFields = $parser->parseJobDescription($contentHtml, $jobTitle, $location);
+
+        $this->line("   -> Sleeping 4s for API rate limits...");
+        sleep(4);
+
+        if ($parsedFields === null) {
+            $this->warn("   -> AI parsing failed for: {$jobTitle}");
+            return null;
+        }
+
+        $expCategory = $this->classifyExperienceLevel(strtolower($jobTitle), $parsedFields, $experienceYears);
+        if ($expCategory === 'experienced') {
+            $yrsDisplay = $experienceYears !== null ? "{$experienceYears}+" : 'classification-based';
+            $this->line("   -> Skipped: Classified as 'experienced' ({$yrsDisplay}). Only intern/fresher/entry-level (0-{$this->maxYears} yrs) allowed.");
+            return null;
+        }
+
+        $batchesField = $this->buildBatchesField($parsedFields, $expCategory, $experienceYears);
+        $jobtypeId    = $this->getCompanyTypeId($parsedFields['companyType'] ?? null);
+        $locationId   = $this->getLocationId($location, $remote['work_mode']);
+        $expLevelId   = $this->getExpLevelId($expCategory, $experienceYears);
+        $roleId       = $this->getRoleId($jobTitle);
+        $provenance   = $this->verifier->classify($jobUrl);
+
+        Jobs::create([
+            'title'                     => $parsedFields['seoTitle'] ?? $jobTitle,
+            'role'                      => $jobTitle,
+            'location'                  => $location,
+            'joblink'                   => $jobUrl,
+            'description'               => $parsedFields['jobDescription'] ?? strip_tags($contentHtml),
+            'rolesAndResponsibilities'  => $parsedFields['rolesAndResponsibilities'] ?? null,
+            'requirements'              => $parsedFields['requirements'] ?? null,
+            'niceToHave'                => $parsedFields['niceToHave'] ?? null,
+            'eligibility'               => $parsedFields['eligibility'] ?? null,
+            'pay'                       => $parsedFields['estimatedPayRange'] ?? null,
+            'batches'                   => $batchesField,
+            'status'                    => 'draft',
+            'jobtype'                   => $jobtypeId,
+            'jobbycity'                 => $locationId,
+            'jobbyrole'                 => $roleId,
+            'jobexplevel'               => $expLevelId,
+            'ats_source'                => $provenance['ats_source'],
+            'verification_tier'         => $provenance['verification_tier'],
+            'experience_years_required' => $experienceYears,
+            'is_fresher_friendly'       => $this->verifier->isFresherFriendly(
+                $experienceYears,
+                $expCategory
+            ),
+            'work_mode'                 => $remote['work_mode'],
+            'remote_restriction'        => $remote['remote_restriction'],
+        ]);
+
+        return [
+            'expCategory' => $expCategory,
+            'workMode'    => $remote['work_mode'],
+        ];
+    }
+
+    /**
+     * Determines if a job title is an eligible technical/software OR technical support role.
+     * Explicitly includes Technical Support Engineer, Technical Customer Support,
+     * and related technical support roles while excluding purely non-technical functions.
+     */
+    public function isTechnicalSoftwareRole(string $title): bool
     {
         $title = strtolower($title);
 
-        // 1. Exclude Non-technical roles (Blacklist)
-        $blacklistRegex = '/\b(support|helpdesk|help desk|customer|sales|marketing|hr|human resources|recruiter|recruiting|talent|operations|ops|designer|design|finance|accounting|accountant|legal|writer|content|admin|administrator|coordinator|executive|assistant|business analyst|product manager|product owner|consultant|strategist|compliance|media|copywriter|editor|purchasing|buyer|logistics|supply chain|growth|social media|pr |public relations|receptionist|clerk|secretary)\b/i';
+        if ($this->isTechnicalSupportRole($title)) {
+            return true;
+        }
+
+        // Exclude non-technical roles for general engineering/software branch
+        $blacklistRegex = '/\b(helpdesk|help desk|customer|sales|marketing|hr|human resources|recruiter|recruiting|talent|operations|ops|designer|design|finance|accounting|accountant|legal|writer|content|admin|administrator|coordinator|executive|assistant|business analyst|product manager|product owner|consultant|strategist|compliance|media|copywriter|editor|purchasing|buyer|logistics|supply chain|growth|social media|pr|public relations|receptionist|clerk|secretary|payroll|billing)\b/i';
         if (preg_match($blacklistRegex, $title)) {
             return false;
         }
 
-        // 2. Include Technical / Software role keywords (Whitelist)
-        $whitelistRegex = '/\b(software|developer|engineer|sde|programmer|coder|frontend|backend|fullstack|full-stack|devops|cloud|qa|test|testing|sdet|data|analytics|machine learning|ml|ai|artificial intelligence|systems|network|security|cybersecurity|database|db|infrastructure|mobile|android|ios|sre|platform|site reliability|automation|embedded|firmware|hardware|computer science|cs|it |information technology)\b/i';
-        if (preg_match($whitelistRegex, $title)) {
-            return true;
+        // Include technical / software engineering role keywords
+        $whitelistRegex = '/\b(support|software|developer|engineer|engineering|sde|swe|programmer|coder|frontend|front-end|backend|back-end|fullstack|full-stack|devops|cloud|qa|test|testing|sdet|data|analytics|machine learning|ml|ai|artificial intelligence|systems|network|security|cybersecurity|database|db|infrastructure|mobile|android|ios|sre|platform|site reliability|automation|embedded|firmware|hardware|computer science|cs|it|information technology)\b/i';
+        return (bool) preg_match($whitelistRegex, $title);
+    }
+
+    /**
+     * Matches technical support roles (Technical Support Engineer, Technical Customer Support,
+     * Application/Cloud/IT/Software/Product Support, Helpdesk/Service Desk, etc.),
+     * while excluding non-technical support functions like Sales/HR/Finance support.
+     */
+    public function isTechnicalSupportRole(string $title): bool
+    {
+        $title = strtolower($title);
+
+        $nonTechSupportBlacklist = '/\b(sales|marketing|hr|human resources|recruiter|recruiting|talent|finance|accounting|accountant|legal|payroll|billing|admin|administrative|executive assistant|office|facilities|logistics|supply chain|procurement|purchasing|merchandising)\b/i';
+        if (preg_match($nonTechSupportBlacklist, $title)) {
+            return false;
+        }
+
+        $techSupportPatterns = [
+            '/\b(?:technical|tech)\s+(?:customer\s+)?support\b/i',
+            '/\bcustomer\s+technical\s+support\b/i',
+            '/\btechnical\s+customer\s+(?:care|service|experience|operations|specialist|representative|associate)\b/i',
+            '/\b(?:customer|client)\s+support\s+(?:engineer|developer|technician|specialist\s*-\s*technical)\b/i',
+            '/\bsupport\s+(?:engineer|developer|technician)\b/i',
+            '/\b(?:application|app|software|cloud|platform|saas|api|developer|solutions?|systems?|network|infrastructure|desktop|it|production|l1|l2|tier\s*[12])\s+(?:technical\s+)?support\b/i',
+            '/\b(?:technical\s+)?(?:help\s*desk|helpdesk|service\s*desk)\b/i',
+        ];
+
+        foreach ($techSupportPatterns as $pattern) {
+            if (preg_match($pattern, $title)) {
+                return true;
+            }
         }
 
         return false;
     }
 
     /**
-     * Checks if a location is strictly in India.
+     * Rejects senior, staff, leadership, or high-level titles early before fetching details.
      */
-    private function isLocationInIndia(string $location): bool
+    public function isSeniorTitle(string $title): bool
+    {
+        return (bool) preg_match(
+            '/\b(?:senior|staff|principal|lead|manager|director|vp|avp|head\s+of|architect|distinguished|fellow|chief|mid-?senior)\b|\bsr\b\.?|\b(?:iii|iv|v|l[4-7]|level\s*[3-9]|tier\s*[3-9])\b/i',
+            $title
+        );
+    }
+
+    /**
+     * Splits a run's quota between globally-remote and outside-India non-global roles.
+     *
+     * @return array{0:int,1:int} [remoteQuota, outsideIndiaQuota]
+     */
+    public function splitQuota(int $max, bool $remoteOnly, ?float $remoteShare = null): array
+    {
+        if ($max <= 0) {
+            return [0, 0];
+        }
+
+        if ($remoteOnly) {
+            return [$max, 0];
+        }
+
+        $share = $remoteShare ?? ($this->input ? (float) $this->option('remote-share') : 0.85);
+        $share = min(1.0, max(0.0, $share));
+
+        if ($share >= 1.0) {
+            return [$max, 0];
+        }
+
+        if ($share <= 0.0) {
+            return [0, $max];
+        }
+
+        $remote = (int) round($max * $share);
+
+        // When $max > 1, ensure remote gets the majority and neither side starves silently.
+        if ($max === 1) {
+            return [1, 0];
+        }
+
+        $remote = max(1, min($max - 1, $remote));
+
+        return [$remote, $max - $remote];
+    }
+
+    /**
+     * Checks if a location string refers to India.
+     */
+    public function isLocationInIndia(string $location): bool
     {
         $location = strtolower($location);
         $indiaKeywords = [
-            'india', 'bangalore', 'bengaluru', 'hyderabad', 'pune', 'mumbai', 
-            'delhi', 'new delhi', 'noida', 'gurugram', 'gurgaon', 'chennai', 
-            'kolkata', 'ahmedabad', 'thiruvananthapuram', 'trivandrum', 'kochi',
-            'indore', 'chandigarh', 'jaipur', 'lucknow', 'coimbatore', 'nagpur',
-            'visakhapatnam', 'vizag', 'bhubaneswar', 'mangalore', 'mysore', 'mysuru'
+            'india', 'bharat', 'bangalore', 'bengaluru', 'hyderabad', 'pune', 'mumbai',
+            'navi mumbai', 'thane', 'delhi', 'new delhi', 'ncr', 'noida', 'gurugram',
+            'gurgaon', 'chennai', 'kolkata', 'ahmedabad', 'thiruvananthapuram', 'trivandrum',
+            'kochi', 'indore', 'chandigarh', 'mohali', 'jaipur', 'lucknow', 'coimbatore',
+            'nagpur', 'visakhapatnam', 'vizag', 'bhubaneswar', 'mangalore', 'mysore', 'mysuru',
+            'surat', 'vadodara', 'karnataka', 'maharashtra', 'telangana', 'tamil nadu', 'kerala',
         ];
+
         foreach ($indiaKeywords as $keyword) {
-            if (str_contains($location, $keyword)) return true;
+            if (preg_match('/\b' . preg_quote($keyword, '/') . '\b/i', $location)) {
+                return true;
+            }
         }
+
         return false;
     }
 
     /**
-     * Checks if a location is Remote or at a global tech hub.
+     * Checks if the description body ties the role specifically to India.
      */
-    private function isRemoteOrGlobal(string $location): bool
-    {
-        $location = strtolower($location);
-        $remoteKeywords = ['remote', 'anywhere', 'global', 'worldwide', 'distributed', 'flexible', 'work from home', 'wfh'];
-        foreach ($remoteKeywords as $keyword) {
-            if (str_contains($location, $keyword)) return true;
-        }
-        if (empty(trim($location))) return true;
-        return false;
-    }
-
-    /**
-     * Extracts the experience requirement in years from job description text.
-     * Returns null if not found, or the max years mentioned.
-     */
-    private function extractExperienceYears(string $contentHtml): ?int
+    private function isIndiaFocusedDescription(string $contentHtml): bool
     {
         $text = strtolower(strip_tags($contentHtml));
-        $maxYears = null;
-
-        // Pattern: "X-Y years" or "X to Y years"
-        if (preg_match_all('/(\d+)\s*(?:-|to)\s*(\d+)\s*\+?\s*(?:years?|yrs?)\b/i', $text, $matches)) {
-            foreach ($matches[2] as $upper) {
-                $val = (int) $upper;
-                if ($maxYears === null || $val > $maxYears) $maxYears = $val;
-            }
-        }
-
-        // Pattern: "X+ years" or "X years of experience"
-        if (preg_match_all('/\b(\d+)\s*\+?\s*(?:years?|yrs?)\s+(?:of\s+)?(?:relevant\s+|professional\s+|hands[- ]on\s+|industry\s+)?experience\b/i', $text, $matches)) {
-            foreach ($matches[1] as $y) {
-                $val = (int) $y;
-                if ($maxYears === null || $val > $maxYears) $maxYears = $val;
-            }
-        }
-
-        // Pattern: "minimum X years" or "at least X years"
-        if (preg_match_all('/(?:minimum|at\s+least|min\.?)\s*(\d+)\s*\+?\s*(?:years?|yrs?)/i', $text, $matches)) {
-            foreach ($matches[1] as $y) {
-                $val = (int) $y;
-                if ($maxYears === null || $val > $maxYears) $maxYears = $val;
-            }
-        }
-
-        return $maxYears;
+        return (bool) preg_match(
+            '/\b(?:based in india|located in india|work from our (?:bengaluru|bangalore|hyderabad|pune|mumbai|delhi|noida|gurgaon|gurugram|chennai) office|india only|residents of india|indian citizens)\b/i',
+            $text
+        );
     }
 
     /**
-     * Classifies the experience level: intern, fresher, mid-level, or experienced.
-     * 
-     * Priority order:
-     *   1. Title keywords for intern/fresher (high confidence)
-     *   2. Title keywords for senior roles (high confidence)
-     *   3. Extracted experience years from description (most reliable for mid-level vs experienced)
-     *   4. Groq LLM classification (last resort, often unreliable)
+     * Evaluates whether the JD's experience requirements fit within 0-{$this->maxYears} years.
+     * Explicitly rejects 3+ / minimum 3+ open-ended demands and ranges above the ceiling,
+     * while allowing 0-3, 1-3, 0-2, 1-2, 0-1, 0+, 1+, 2+, internships, and freshers.
+     *
+     * @return array{years:?int, reject:bool, reason:?string}
      */
-    private function classifyExperienceLevel(string $title, array $parsedFields, ?int $experienceYears): string
+    public function analyzeExperienceRequirement(string $contentHtml): array
     {
-        // ── Step 1: Title clearly says intern/fresher → always trust this ──
-        if (Str::contains($title, ['intern', 'internship'])) return 'intern';
-        if (Str::contains($title, ['fresher', 'trainee', 'apprentice', 'new grad'])) return 'fresher';
+        $text = mb_strtolower(strip_tags(html_entity_decode($contentHtml, ENT_QUOTES | ENT_HTML5, 'UTF-8')), 'UTF-8');
+        $maxYears = null;
 
-        // ── Step 2: Title clearly says senior/staff/manager/director → experienced ──
-        if (Str::contains($title, ['senior', 'sr.', 'staff', 'principal', 'lead', 'manager', 'director', 'vp', 'head of'])) {
+        // 1. Range format: "X-Y years", "X–Y years", "X to Y years"
+        if (preg_match_all('/(\d+)\s*(?:-|–|—|to)\s*(\d+)\s*(\+)?\s*(?:years?|yrs?)\b/iu', $text, $matches, PREG_SET_ORDER)) {
+            foreach ($matches as $m) {
+                $lower   = (int) $m[1];
+                $upper   = (int) $m[2];
+                $hasPlus = !empty($m[3]);
+
+                if ($upper > 25 || $lower > $upper) {
+                    continue;
+                }
+
+                if ($maxYears === null || $upper > $maxYears) {
+                    $maxYears = $upper;
+                }
+
+                if ($upper > $this->maxYears) {
+                    return ['years' => $maxYears, 'reject' => true, 'reason' => "demands {$lower}-{$upper} yrs (ceiling {$this->maxYears})"];
+                }
+
+                if ($hasPlus && $upper >= $this->maxYears && $this->maxYears > 0) {
+                    return ['years' => $maxYears, 'reject' => true, 'reason' => "demands {$lower}-{$upper}+ yrs (exceeds 0-{$this->maxYears} range)"];
+                }
+            }
+        }
+
+        // 2. Experience prefix: "experience: X-Y years", "experience of X+ years"
+        if (preg_match_all('/(?:experience|exp\.?)[\s:]*(?:of\s*)?(\d+)\s*(\+)?\s*(?:(?:-|–|—|to)\s*(\d+)\s*(\+)?)?\s*(?:years?|yrs?)\b/iu', $text, $matches, PREG_SET_ORDER)) {
+            foreach ($matches as $m) {
+                $first      = (int) $m[1];
+                $firstPlus  = !empty($m[2]);
+                $second     = isset($m[3]) && $m[3] !== '' ? (int) $m[3] : null;
+                $secondPlus = !empty($m[4]);
+
+                $upper   = $second !== null ? $second : $first;
+                $hasPlus = $second !== null ? $secondPlus : $firstPlus;
+
+                if ($upper > 25) {
+                    continue;
+                }
+
+                if ($maxYears === null || $upper > $maxYears) {
+                    $maxYears = $upper;
+                }
+
+                if ($upper > $this->maxYears) {
+                    return ['years' => $maxYears, 'reject' => true, 'reason' => "demands {$upper} yrs (ceiling {$this->maxYears})"];
+                }
+
+                if ($hasPlus && $upper >= $this->maxYears && $this->maxYears > 0) {
+                    return ['years' => $maxYears, 'reject' => true, 'reason' => "demands {$upper}+ yrs (exceeds 0-{$this->maxYears} range)"];
+                }
+            }
+        }
+
+        // 3. Single number + experience / domain context: "3+ years of experience", "4+ years in technical support"
+        $singlePatterns = [
+            '/\b(\d+)\s*(\+)?\s*(?:years?|yrs?)(?:\s*[\'’])?\s+(?:of\s+)?(?:relevant\s+|related\s+|professional\s+|practical\s+|industry\s+|work\s+|hands[- ]on\s+|direct\s+|technical\s+|customer\s+support\s+|software\s+|engineering\s+|support\s+)?(?:experience|background)\b/iu',
+            '/\b(\d+)\s*(\+)?\s*(?:years?|yrs?)\s+(?:working\s+(?:with|in|on)|building|developing|supporting|troubleshooting|managing|in\s+(?:software|tech|technical|support|customer\s+support|engineering|it|qa|devops|cloud|data))\b/iu',
+        ];
+
+        foreach ($singlePatterns as $pattern) {
+            if (preg_match_all($pattern, $text, $matches, PREG_SET_ORDER)) {
+                foreach ($matches as $m) {
+                    $yrs     = (int) $m[1];
+                    $hasPlus = !empty($m[2]);
+
+                    if ($yrs > 25) {
+                        continue;
+                    }
+
+                    if ($maxYears === null || $yrs > $maxYears) {
+                        $maxYears = $yrs;
+                    }
+
+                    if ($yrs > $this->maxYears) {
+                        return ['years' => $maxYears, 'reject' => true, 'reason' => "demands {$yrs} yrs (ceiling {$this->maxYears})"];
+                    }
+
+                    if ($hasPlus && $yrs >= $this->maxYears && $this->maxYears > 0) {
+                        return ['years' => $maxYears, 'reject' => true, 'reason' => "demands {$yrs}+ yrs (exceeds 0-{$this->maxYears} range)"];
+                    }
+                }
+            }
+        }
+
+        // 4. Minimum / at least X years
+        if (preg_match_all('/(?:minimum|at\s+least|min\.?)\s*(?:of\s+)?(\d+)\s*(\+)?\s*(?:years?|yrs?)\b/iu', $text, $matches, PREG_SET_ORDER)) {
+            foreach ($matches as $m) {
+                $yrs = (int) $m[1];
+                if ($yrs > 25) {
+                    continue;
+                }
+
+                if ($maxYears === null || $yrs > $maxYears) {
+                    $maxYears = $yrs;
+                }
+
+                if ($yrs > $this->maxYears || ($yrs >= $this->maxYears && $this->maxYears > 0)) {
+                    return ['years' => $maxYears, 'reject' => true, 'reason' => "demands minimum {$yrs} yrs (exceeds 0-{$this->maxYears} range)"];
+                }
+            }
+        }
+
+        // 5. Seniority phrases when no explicit 0-3 year allowance was stated
+        if ($maxYears === null) {
+            $seniorPhrases = [
+                'extensive experience',
+                'seasoned professional',
+                'deep expertise',
+                'significant experience',
+                'substantial experience',
+            ];
+            foreach ($seniorPhrases as $phrase) {
+                if (str_contains($text, $phrase)) {
+                    return ['years' => null, 'reject' => true, 'reason' => "senior phrasing '{$phrase}'"];
+                }
+            }
+        }
+
+        return ['years' => $maxYears, 'reject' => false, 'reason' => null];
+    }
+
+    /**
+     * Classifies the experience level: intern, fresher, entry-level, or experienced.
+     */
+    public function classifyExperienceLevel(string $title, array $parsedFields, ?int $experienceYears): string
+    {
+        $title = strtolower($title);
+
+        if (Str::contains($title, ['intern', 'internship', 'co-op', 'coop'])) {
+            return 'intern';
+        }
+        if (Str::contains($title, ['fresher', 'trainee', 'apprentice', 'new grad', 'graduate', 'entry level', 'entry-level', 'junior', 'jr.'])) {
+            return 'fresher';
+        }
+
+        if ($this->isSeniorTitle($title)) {
             return 'experienced';
         }
 
-        // ── Step 3: Use extracted experience years (MOST RELIABLE for mid-level vs experienced) ──
-        // This takes priority over Groq because Groq often misclassifies 2-3 year roles as "experienced"
         if ($experienceYears !== null) {
-            if ($experienceYears <= 0) return 'fresher';
-            if ($experienceYears <= 2) return 'fresher';
-            if ($experienceYears <= 5) return 'mid-level';
+            if ($experienceYears <= 1) {
+                return 'fresher';
+            }
+            if ($experienceYears <= $this->maxYears) {
+                return 'entry-level';
+            }
             return 'experienced';
         }
 
-        // ── Step 4: Groq classification (last resort, only if no years were extracted) ──
         if (isset($parsedFields['jobRoleCategory'])) {
             $cat = strtolower($parsedFields['jobRoleCategory']);
             if (str_contains($cat, 'intern')) return 'intern';
             if (str_contains($cat, 'fresher')) return 'fresher';
-            // NOTE: We do NOT trust Groq's "experienced" classification here
-            // because it's frequently wrong. If Groq says experienced but
-            // no years were extracted, default to mid-level to be safe.
-            if (str_contains($cat, 'experienced')) return 'mid-level';
+            if (str_contains($cat, 'entry')) return 'entry-level';
+            if (str_contains($cat, 'mid')) return 'entry-level';
+            if (str_contains($cat, 'experienced')) return 'experienced';
         }
 
-        return 'fresher'; // Default if nothing else matched
+        return 'fresher';
     }
 
     /**
@@ -624,139 +894,130 @@ class ScrapeAtsJobs extends Command
     {
         $parts = [];
 
-        // Add passout batch info from Groq if available
         if (!empty($parsedFields['eligibleBatches'])) {
             $parts[] = $parsedFields['eligibleBatches'];
         }
 
-        // Add experience requirement label
         if ($expCategory === 'intern') {
             $parts[] = 'Internship (No experience required)';
         } elseif ($expCategory === 'fresher') {
-            $parts[] = '0-2 years experience';
-        } elseif ($expCategory === 'mid-level') {
-            $yrs = $experienceYears ?? 4;
-            $parts[] = "2-{$yrs} years experience required";
+            $parts[] = $experienceYears === 1 ? '0-1 years experience' : '0-1 years / Freshers';
+        } elseif ($expCategory === 'entry-level' || $expCategory === 'mid-level') {
+            $yrs = min($this->maxYears, $experienceYears ?? $this->maxYears);
+            $parts[] = "0-{$yrs} years experience";
         } elseif ($expCategory === 'experienced') {
-            $yrs = $experienceYears ?? 5;
+            $yrs = $experienceYears ?? ($this->maxYears + 1);
             $parts[] = "{$yrs}+ years experience required";
         }
 
-        return implode(' | ', $parts) ?: '2024, 2025 passout';
+        return implode(' | ', $parts) ?: '2024, 2025, 2026 passout';
     }
 
     /**
-     * Maps location string to LocationCat ID.
+     * Maps location & work mode to LocationCat ID (Remote or OutSide IN for global/outside-India jobs).
      */
-    private function getLocationId(string $location): int
+    private function getLocationId(string $location, string $workMode = RemoteWorkClassifier::MODE_ONSITE): int
     {
+        if ($workMode === RemoteWorkClassifier::MODE_REMOTE_GLOBAL) {
+            return $this->lookupLocationCatId('Remote', 4);
+        }
+
         $loc = strtolower($location);
         if (str_contains($loc, 'bengaluru') || str_contains($loc, 'bangalore')) return 1;
         if (str_contains($loc, 'noida') || str_contains($loc, 'delhi') || str_contains($loc, 'new delhi')) return 2;
         if (str_contains($loc, 'gurgaon') || str_contains($loc, 'gurugram') || str_contains($loc, 'haryana')) return 3;
-        if (str_contains($loc, 'remote') || str_contains($loc, 'anywhere') || str_contains($loc, 'work from home')) return 4;
         if (str_contains($loc, 'hyderabad') || str_contains($loc, 'secunderabad')) return 5;
         if (str_contains($loc, 'chennai') || str_contains($loc, 'madras')) return 6;
         if (str_contains($loc, 'pune')) return 7;
         if (str_contains($loc, 'mumbai') || str_contains($loc, 'bombay') || str_contains($loc, 'navi mumbai')) return 8;
 
-        return 1; // Default to Bengaluru
+        if ($this->classifier()->isRemote($workMode)) {
+            return $this->lookupLocationCatId('OutSide IN', $this->lookupLocationCatId('Remote', 4));
+        }
+
+        return $this->lookupLocationCatId('OutSide IN', $this->lookupLocationCatId('Remote', 4));
+    }
+
+    private function lookupLocationCatId(string $name, int $fallback): int
+    {
+        if (array_key_exists($name, $this->locationIdCache)) {
+            return $this->locationIdCache[$name];
+        }
+
+        try {
+            $id = \App\Models\LocationCat::where('name', $name)->value('id');
+            $resolved = $id ? (int) $id : $fallback;
+        } catch (\Throwable $e) {
+            $resolved = $fallback;
+        }
+
+        return $this->locationIdCache[$name] = $resolved;
+    }
+
+    /**
+     * Maps a job title to the matching Roles category ID if present in DB.
+     */
+    private function getRoleId(string $title): ?int
+    {
+        $roleName = $this->resolveRoleCategoryName($title);
+        if ($roleName === null) {
+            return null;
+        }
+
+        if (array_key_exists($roleName, $this->roleIdCache)) {
+            return $this->roleIdCache[$roleName];
+        }
+
+        try {
+            $id = \App\Models\Roles::where('name', $roleName)->value('id');
+            $resolved = $id ? (int) $id : null;
+        } catch (\Throwable $e) {
+            $resolved = null;
+        }
+
+        return $this->roleIdCache[$roleName] = $resolved;
+    }
+
+    private function resolveRoleCategoryName(string $title): ?string
+    {
+        if ($this->isTechnicalSupportRole($title)) {
+            return 'Technical Support Engineer';
+        }
+
+        $t = strtolower($title);
+        if (preg_match('/\b(fullstack|full-stack|full stack)\b/', $t)) return 'Full Stack Developer';
+        if (preg_match('/\b(frontend|front-end|front end)\b/', $t)) return 'Frontend Developer';
+        if (preg_match('/\b(backend|back-end|back end)\b/', $t)) return 'Backend Developer';
+        if (preg_match('/\b(devops|sre|site reliability)\b/', $t)) return 'DevOps Engineer';
+        if (preg_match('/\b(qa|sdet|test|testing|quality assurance)\b/', $t)) return 'QA/Automation Tester';
+        if (preg_match('/\b(machine learning|ml|ai|artificial intelligence)\b/', $t)) return 'Machine Learning Engineer';
+        if (preg_match('/\b(data scientist)\b/', $t)) return 'Data Scientist';
+        if (preg_match('/\b(data analyst|analytics)\b/', $t)) return 'Data Analyst';
+        if (preg_match('/\b(cloud)\b/', $t)) return 'Cloud Engineer';
+        if (preg_match('/\b(cybersecurity|security)\b/', $t)) return 'Cybersecurity Analyst';
+        if (preg_match('/\b(software|developer|engineer|sde|swe|programmer|mobile|android|ios)\b/', $t)) return 'Software Developer/Engineer';
+
+        return null;
     }
 
     /**
      * Maps experience category and years to ExpLevelCat ID.
      */
-    private function getExpLevelId(string $expCategory, ?int $years = null): int
+    public function getExpLevelId(string $expCategory, ?int $years = null): int
     {
         if ($expCategory === 'intern') return 1; // Internships
         if ($expCategory === 'fresher') {
             if ($years === 1) return 3; // 0-1 Years
             return 2; // Freshers
         }
-        if ($expCategory === 'mid-level') {
-            if ($years !== null && $years <= 3) return 4; // 1-3 Years
+        if ($expCategory === 'entry-level' || $expCategory === 'mid-level') {
+            if ($years === null || $years <= 3) return 4; // 1-3 Years
             return 5; // 3-5 Years
         }
         if ($expCategory === 'experienced') {
             return 6; // Senior Roles (5+ Years)
         }
         return 2; // Default to Freshers
-    }
-
-    /**
-     * Checks if a job description indicates 4+ years of experience required.
-     * Parses ALL experience range mentions and rejects if the UPPER BOUND exceeds 3 years.
-     * 
-     * Examples that PASS (allowed):
-     *   - "0-2 years" → upper=2 ✓
-     *   - "1-3 years of experience" → upper=3 ✓
-     *   - "0+ years" → upper=0 ✓
-     *   
-     * Examples that FAIL (rejected):
-     *   - "2-7 years" → upper=7 ✗
-     *   - "3-5 years" → upper=5 ✗  
-     *   - "4+ years" → upper=4 ✗
-     *   - "5 years of experience" → upper=5 ✗
-     *   - "minimum 4 years" → upper=4 ✗
-     */
-    private function requiresHighExperience(string $contentHtml): bool
-    {
-        $text = strtolower(strip_tags($contentHtml));
-
-        // ── Pattern 1: Range format "X-Y years" or "X to Y years" ──
-        // Captures: "2-7 years", "3 to 5 years", "2 - 4 yrs experience"
-        if (preg_match_all('/(\d+)\s*(?:-|to)\s*(\d+)\s*\+?\s*(?:years?|yrs?)\b/i', $text, $matches)) {
-            foreach ($matches[2] as $upperBound) {
-                if ((int) $upperBound > 3) {
-                    return true;
-                }
-            }
-        }
-
-        // ── Pattern 2: Single number "X+ years" or "X years of experience" ──
-        // Captures: "4+ years", "5 years of experience", "7 yrs"
-        if (preg_match_all('/\b(\d+)\s*\+?\s*(?:years?|yrs?)\s+(?:of\s+)?(?:relevant\s+|professional\s+|hands[- ]on\s+|industry\s+)?experience\b/i', $text, $matches)) {
-            foreach ($matches[1] as $years) {
-                if ((int) $years > 3) {
-                    return true;
-                }
-            }
-        }
-
-        // ── Pattern 3: "minimum X years" or "at least X years" ──
-        if (preg_match_all('/(?:minimum|at\s+least|min\.?)\s*(\d+)\s*\+?\s*(?:years?|yrs?)/i', $text, $matches)) {
-            foreach ($matches[1] as $years) {
-                if ((int) $years > 3) {
-                    return true;
-                }
-            }
-        }
-
-        // ── Pattern 4: "experience of X+ years" or "experience: X years" ──
-        if (preg_match_all('/experience[\s:]*(?:of\s*)?(\d+)\s*\+?\s*(?:-|to)?\s*(?:\d+)?\s*(?:years?|yrs?)/i', $text, $matches)) {
-            foreach ($matches[1] as $years) {
-                if ((int) $years > 3) {
-                    return true;
-                }
-            }
-        }
-
-        // ── Pattern 5: Seniority phrases that strongly imply 5+ years ──
-        $seniorPhrases = [
-            'extensive experience',
-            'seasoned professional',
-            'deep expertise',
-            'proven track record',
-            'significant experience',
-            'substantial experience',
-        ];
-        foreach ($seniorPhrases as $phrase) {
-            if (str_contains($text, $phrase)) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /**

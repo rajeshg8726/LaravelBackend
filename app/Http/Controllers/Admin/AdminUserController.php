@@ -43,12 +43,40 @@ public function index(Request $request)
         return response()->json(['success' => true, 'user' => $user]);
     }
 
-    /** PUT /api/admin/users/{id}/toggle-status */
+    /**
+     * PUT /api/admin/users/{id}/toggle-status
+     *
+     * Kept for the existing admin UI. Two things were wrong before: `is_active`
+     * was not fillable so update() silently discarded it, and deactivating did
+     * not revoke tokens — so a "deactivated" user simply carried on with the
+     * session they already held.
+     *
+     * Prefer /users/{id}/suspend, which also records a reason for the audit trail.
+     */
     public function toggleStatus($id)
     {
         $user = User::findOrFail($id);
-        $user->update(['is_active' => !$user->is_active]);
-        return response()->json(['success' => true, 'user' => $user->fresh()], 200, [], JSON_INVALID_UTF8_SUBSTITUTE);
+        $deactivating = $user->is_active !== false;
+
+        $user->forceFill([
+            'is_active'        => !$deactivating,
+            'suspended_at'     => $deactivating ? now() : null,
+            'suspended_reason' => $deactivating ? 'Deactivated from admin user list' : null,
+        ])->save();
+
+        $revoked = 0;
+        if ($deactivating) {
+            $revoked = $user->tokens()->count();
+            $user->tokens()->delete();
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => $deactivating
+                ? "Account deactivated and {$revoked} active session(s) revoked."
+                : 'Account reactivated.',
+            'user'    => $user->fresh(),
+        ], 200, [], JSON_INVALID_UTF8_SUBSTITUTE);
     }
 
     /** PUT /api/admin/users/{id}/revoke-pro */

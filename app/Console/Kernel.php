@@ -15,7 +15,20 @@ class Kernel extends ConsoleKernel
      */
     protected function schedule(Schedule $schedule)
     {
-        // $schedule->command('inspire')->hourly();
+        // Keep measured skill demand in step with the job corpus. Cheap (one
+        // pass over descriptions, no external API) so nightly is fine, and it
+        // means displayed percentages never drift from the postings we hold.
+        $schedule->command('skills:compute-prevalence')
+            ->dailyAt('04:30')
+            ->withoutOverlapping()
+            ->runInBackground();
+
+        // Classify provenance for anything added outside the scraper, so no
+        // listing is ever shown without a verification verdict.
+        $schedule->command('jobs:backfill-provenance')
+            ->dailyAt('04:00')
+            ->withoutOverlapping()
+            ->runInBackground();
     }
 
     /**

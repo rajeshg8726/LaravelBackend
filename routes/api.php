@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Admin\AdminActivityController;
 use App\Http\Controllers\Admin\AdminAuthController;
 use App\Http\Controllers\Admin\AdminJobController;
 use App\Http\Controllers\Admin\AdminUserController;
@@ -9,7 +10,9 @@ use App\Http\Controllers\AuthController;
 use App\Http\Controllers\CandidateController;
 use App\Http\Controllers\Categories;
 use App\Http\Controllers\ClientController;
+use App\Http\Controllers\CompanyIntelController;
 use App\Http\Controllers\SitemapController;
+use App\Http\Controllers\SkillPrevalenceController;
 use App\Http\Controllers\TrackerController;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
@@ -41,7 +44,9 @@ Route::post('/register/candidate', [AuthController::class, 'registerCandidate'])
 Route::post('/register/employer', [AuthController::class, 'registerEmployer']);
 Route::post('/login', [AuthController::class, 'login']);
 // Protected Routes (Requires a valid token)
-Route::middleware('auth:sanctum')->group(function () {
+// 'active'   — a suspended account is rejected even if it still holds a token
+// 'activity' — records meaningful actions to the per-user audit trail
+Route::middleware(['auth:sanctum', 'active', 'activity'])->group(function () {
     Route::post('/logout', [AuthController::class, 'logout']);
 
     // Future expansion:
@@ -64,8 +69,14 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/candidate/resume-health/latest', [AiMatchController::class, 'getLatestResumeHealth']);
 
     // Application Tracker Routes
-    Route::apiResource('tracker', TrackerController::class);
+    // Declared before the apiResource so the literal segments are not swallowed
+    // by the {tracker} wildcard.
+    Route::get('tracker-autopsy', [TrackerController::class, 'autopsy']);
+    Route::get('tracker/{id}/rounds', [TrackerController::class, 'rounds']);
+    Route::post('tracker/{id}/rounds', [TrackerController::class, 'storeRound']);
+    Route::delete('tracker/{id}/rounds/{roundId}', [TrackerController::class, 'destroyRound']);
     Route::get('tracker/{id}/ai-insights', [TrackerController::class, 'getAiInsights']);
+    Route::apiResource('tracker', TrackerController::class);
 
     Route::post('/payments/create-order', [PaymentController::class, 'createOrder']);
     Route::post('/payments/verify', [PaymentController::class, 'verifyPayment']);
@@ -80,19 +91,42 @@ Route::post('/reset-password',  [AuthController::class, 'resetPassword']);
 Route::post('/webhooks/razorpay', [PaymentController::class, 'webhook']);
 
 
+// Company interview intelligence — public read, so candidates can check a
+// company before a loop without having to sign up first.
+Route::get('company-intel', [CompanyIntelController::class, 'directory']);
+Route::get('company-intel/{company}', [CompanyIntelController::class, 'show']);
+
+// Measured skill demand, computed from indexed postings.
+Route::get('skill-prevalence', [SkillPrevalenceController::class, 'index']);
+
 Route::get('getAllJobs', [ClientController::class, 'index']);
 Route::post('contactus', [ClientController::class, 'contactUs']);
 Route::get('jobs-search', [ClientController::class, 'search']);
 Route::post('/jobs/filter', [ClientController::class, 'filter']);
 Route::get('sitemap.xml', [SitemapController::class, 'generateSitemap']);
 
-Route::post('job', [AdminController::class, 'insertJobs']);
+// Public: a single job by id, used by the job detail page.
 Route::get('job/{id}', [AdminController::class, 'jobsbyId']);
-Route::post('adminlogin', [AdminController::class, 'login']);
-Route::delete('deletejob/{id}', [AdminController::class, 'deleteJob']);
-Route::delete('deleteFeedback/{id}', [AdminController::class, 'deleteUserFeedback']);
-Route::post('updateJob/{id}', [AdminController::class, 'updateJob']);
-Route::get('getContacts', [AdminController::class, 'getContactUs']);
+
+/*
+ * Destructive and PII-exposing operations. These were previously public — any
+ * unauthenticated caller could delete every job or download the full contact
+ * list. They now require an authenticated admin, matching the /api/admin/*
+ * group below.
+ *
+ * `adminlogin` (AdminController@login) has been removed entirely: it compared
+ * passwords in plaintext and returned the whole admin row as a "token".
+ * Use POST /api/admin/login, which hashes and issues a real Sanctum token.
+ */
+Route::middleware(['auth:sanctum', 'admin'])->group(function () {
+    Route::post('job', [AdminController::class, 'insertJobs']);
+    Route::delete('deletejob/{id}', [AdminController::class, 'deleteJob']);
+    Route::delete('deleteFeedback/{id}', [AdminController::class, 'deleteUserFeedback']);
+    Route::post('updateJob/{id}', [AdminController::class, 'updateJob']);
+    Route::get('getContacts', [AdminController::class, 'getContactUs']);
+    Route::delete('deletePost/{id}', [AdminController::class, 'deletePost']);
+});
+
 Route::get('getAllBatches', [AdminController::class, 'getAllBatches']);
 Route::get('getAllRoles', [AdminController::class, 'getAllRoles']);
 Route::get('getAllDomains', [AdminController::class, 'getAllDomains']);
@@ -156,38 +190,41 @@ Route::get('getMachineLearningEngineerJobs', [AdminController::class, 'getMachin
 
 
 
-// Interview Blog Posts Routes
-Route::post('insertBlogPosts', [ClientController::class, 'insertBlogPosts']);
+// Interview Blog Posts Routes — public reads
 Route::post('subscribeNewsletter', [ClientController::class, 'userSubscribeForEmailNotify']);
-Route::get('getAllUserSubscriberForEmailNotify', [ClientController::class, 'getAllUserSubscriberForEmailNotify']);
 Route::get('getAllBlogPosts', [ClientController::class, 'getAllBlogPosts']);
 Route::get('getBlogPostsByID/{id}', [ClientController::class, 'getBlogPostsByID']);
-Route::delete('deletePost/{id}', [AdminController::class, 'deletePost']);
 
-
-// Categories Routes
-Route::post('insertCategory', [Categories::class, 'addCategories']);
+// Categories — public reads, used to build the job filter UI.
 Route::get('getCategory', [Categories::class, 'getCategory']);
-
-
-Route::post('insertRoleCat', [Categories::class, 'insertRoleCat']);
 Route::get('getRolesCat', [Categories::class, 'getRolesCat']);
-Route::post('insertCompanyCat', [Categories::class, 'insertCompanyCat']);
 Route::get('getCompanyCat', [Categories::class, 'getCompanyCat']);
-Route::post('insertCategories', [Categories::class, 'insertCategories']);
 Route::get('getCategories', [Categories::class, 'getCategories']);
-Route::post('insertDomainCat', [Categories::class, 'insertDomainCat']);
 Route::get('getDomainCat', [Categories::class, 'geDomainCat']);
-Route::post('insertExpLevelCat', [Categories::class, 'insertExpLevelCat']);
 Route::get('getExpLevelCat', [Categories::class, 'getExpLevelCat']);
-Route::post('insertLocationCat', [Categories::class, 'insertLocationCat']);
 Route::get('getLocationCat', [Categories::class, 'getLocationCat']);
-Route::post('insertPayCat', [Categories::class, 'insertPayCat']);
 Route::get('getPayCat', [Categories::class, 'getPayCat']);
-Route::post('insertPayCat', [Categories::class, 'insertPayCat']);
-Route::get('getPayCat', [Categories::class, 'getPayCat']);
-Route::post('insertBatchCat', [Categories::class, 'insertBatchCat']);
 Route::get('getBatchCat', [Categories::class, 'getBatchCat']);
+
+/*
+ * Content and taxonomy writes. Previously public, which let anyone insert
+ * arbitrary blog posts and category rows, and read the full newsletter
+ * subscriber list (PII).
+ */
+Route::middleware(['auth:sanctum', 'admin'])->group(function () {
+    Route::post('insertBlogPosts', [ClientController::class, 'insertBlogPosts']);
+    Route::get('getAllUserSubscriberForEmailNotify', [ClientController::class, 'getAllUserSubscriberForEmailNotify']);
+
+    Route::post('insertCategory', [Categories::class, 'addCategories']);
+    Route::post('insertRoleCat', [Categories::class, 'insertRoleCat']);
+    Route::post('insertCompanyCat', [Categories::class, 'insertCompanyCat']);
+    Route::post('insertCategories', [Categories::class, 'insertCategories']);
+    Route::post('insertDomainCat', [Categories::class, 'insertDomainCat']);
+    Route::post('insertExpLevelCat', [Categories::class, 'insertExpLevelCat']);
+    Route::post('insertLocationCat', [Categories::class, 'insertLocationCat']);
+    Route::post('insertPayCat', [Categories::class, 'insertPayCat']);
+    Route::post('insertBatchCat', [Categories::class, 'insertBatchCat']);
+});
 
 
 
@@ -211,6 +248,18 @@ Route::prefix('admin')->group(function () {
         Route::post('/jobs/{id}/logo',         [AdminJobController::class, 'uploadLogo']);
         // Users
         Route::get('/users',                        [AdminUserController::class, 'index']);
+
+        // ── User oversight: activity trail, risk review, moderation ──
+        // Declared before /users/{id} so the literal segments are not captured
+        // by the wildcard.
+        Route::get('/activity',                     [AdminActivityController::class, 'index']);
+        Route::get('/risk-review',                  [AdminActivityController::class, 'riskReview']);
+        Route::get('/users/{id}/activity',          [AdminActivityController::class, 'forUser']);
+        Route::get('/users/{id}/deletion-preview',  [AdminActivityController::class, 'deletionPreview']);
+        Route::put('/users/{id}/suspend',           [AdminActivityController::class, 'suspend']);
+        Route::put('/users/{id}/reactivate',        [AdminActivityController::class, 'reactivate']);
+        Route::delete('/users/{id}',                [AdminActivityController::class, 'destroy']);
+
         Route::get('/users/{id}',                   [AdminUserController::class, 'show']);
         Route::put('/users/{id}/toggle-status',     [AdminUserController::class, 'toggleStatus']);
         Route::put('/users/{id}/revoke-pro',        [AdminUserController::class, 'revokePro']);

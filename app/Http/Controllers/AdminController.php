@@ -22,30 +22,14 @@ use Illuminate\Support\Facades\Validator;
 
 class AdminController extends Controller
 {
-    public function login(Request $request)
-    {
-
-        // Validate the input data
-        $validator = Validator::make($request->all(), [
-            'email' => 'required|email',
-            'password' => 'required|string|min:3',
-        ]);
-
-        if ($validator->fails()) {
-            return response()->json($validator->errors(), 422);
-        }
-
-        // Get details of admin from db
-        // Attempt to find the admin by email
-        $admin = Admin::where('email', $request->email)->first();
-
-        if ($admin->password == $request->password) {
-            return response()->json([
-                'token' => $admin,
-
-            ], 200);
-        }
-    }
+    /*
+     * login() removed — it compared passwords in plaintext, returned the entire
+     * admin record (including the password hash column) as the "token", and
+     * threw a null-reference error on an unknown email.
+     *
+     * Admin authentication lives in Admin\AdminAuthController::login, reached at
+     * POST /api/admin/login. It uses Hash::check and issues a Sanctum token.
+     */
 
     public function insertJobs(Request $request)
     {

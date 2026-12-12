@@ -65,5 +65,10 @@ class Kernel extends HttpKernel
         'throttle' => \Illuminate\Routing\Middleware\ThrottleRequests::class,
         'verified' => \Illuminate\Auth\Middleware\EnsureEmailIsVerified::class,
         'admin'    => \App\Http\Middleware\EnsureIsAdmin::class,
+        // Blocks suspended accounts on every authenticated request, so a token
+        // issued before suspension stops working immediately.
+        'active'   => \App\Http\Middleware\EnsureUserIsActive::class,
+        // Writes the per-user audit trail the admin activity view reads.
+        'activity' => \App\Http\Middleware\RecordUserActivity::class,
     ];
 }

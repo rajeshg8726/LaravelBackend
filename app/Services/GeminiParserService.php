@@ -9,7 +9,7 @@ class GeminiParserService
 {
     /**
      * Parses raw HTML job description using Gemini (primary) + Groq (fallback).
-     * Never returns "Not specified" — always generates realistic and accurate content.
+     * Never returns "Not specified" â€” always generates realistic and accurate content.
      */
     public function parseJobDescription(string $htmlContent, string $jobTitle = '', string $location = ''): ?array
     {
@@ -49,26 +49,31 @@ class GeminiParserService
     private function buildPrompt(string $cleanText, string $jobTitle, string $location): string
     {
         return <<<PROMPT
-You are an expert Indian tech recruiter. Extract and GENERATE job listing data from the text below.
+You are an expert global tech and technical support recruiter. Extract and GENERATE job listing data from the text below.
 
 CRITICAL RULES:
 1. Return ONLY a valid JSON object. No markdown code blocks, no explanation.
 2. EVERY field MUST have meaningful content. NEVER use "Not specified", "N/A", "None", or empty strings.
-3. If information is not explicitly in the text, GENERATE realistic and relevant content based on the job title "{$jobTitle}", location "{$location}", and Indian tech industry standards.
-4. For estimatedPayRange: ALWAYS provide a realistic INR LPA estimate even if salary is not mentioned (e.g. 4-8 LPA, 6-12 LPA). Use Indian market standards.
+3. If information is not explicitly in the text, GENERATE realistic and relevant content based on the job title "{$jobTitle}", location "{$location}", and international remote/tech industry standards.
+4. For estimatedPayRange: extract the exact salary/compensation range and currency if stated in the text; otherwise provide a realistic market estimate appropriate to the job location and entry-level (0-3 years) role (e.g. "USD 45k-70k/yr" or "Competitive / Global Remote").
 5. Use \\n to separate bullet points within text fields.
+6. For jobRoleCategory:
+   - "intern": internships, co-ops, student roles
+   - "fresher": 0-1 years experience, new grad, trainee
+   - "entry-level": 1-3 years experience, junior, associate, L1/L2 technical support
+   - "experienced": 4+ years experience, senior, lead, staff, manager
 
 REQUIRED JSON FIELDS:
 {
   "rolesAndResponsibilities": "3-5 key responsibilities based on the role, separated by \\n",
   "requirements": "3-5 mandatory skills/qualifications, separated by \\n",
   "niceToHave": "2-3 preferred/bonus qualifications, separated by \\n",
-  "eligibility": "Degree requirements and passout years e.g. B.Tech/M.Tech/MCA/BCA, 2023-2026 passout",
-  "estimatedPayRange": "Salary range in INR LPA e.g. 4-8 LPA",
-  "jobRoleCategory": "EXACTLY one of: fresher, intern, experienced",
-  "eligibleBatches": "Graduation years e.g. 2023, 2024, 2025, 2026",
+  "eligibility": "Degree or practical eligibility requirements e.g. Bachelor's degree in CS/IT or equivalent experience (0-3 years / 2023-2026 graduates)",
+  "estimatedPayRange": "Salary range in the posting's currency (or realistic estimate for {$location})",
+  "jobRoleCategory": "EXACTLY one of: intern, fresher, entry-level, experienced",
+  "eligibleBatches": "Graduation years or entry cohorts e.g. 2023, 2024, 2025, 2026",
   "jobDescription": "60-80 word professional summary about the company and role",
-  "seoTitle": "Company name ONLY e.g. Google, Flipkart, TCS, InMobi",
+  "seoTitle": "Company name ONLY e.g. GitLab, Stripe, Canonical, Zapier",
   "companyType": "EXACTLY one of: Product-Based, MNC, Service-Based, Startup, Gaming Studio"
 }
 
@@ -78,7 +83,7 @@ PROMPT;
     }
 
     /**
-     * Call Google Gemini API (gemini-2.5-flash — ultra-fast & high quality).
+     * Call Google Gemini API (gemini-2.5-flash â€” ultra-fast & high quality).
      */
     private function callGemini(string $prompt): ?array
     {
@@ -95,7 +100,7 @@ PROMPT;
                 ->timeout(40)
                 ->post($url, [
                     'systemInstruction' => [
-                        'parts' => [['text' => 'You are a JSON-only data extractor for Indian tech jobs. Output ONLY valid JSON. No markdown, no explanations.']]
+                        'parts' => [['text' => 'You are a JSON-only data extractor for global tech and technical support jobs. Output ONLY valid JSON. No markdown, no explanations.']]
                     ],
                     'contents' => [
                         [
@@ -130,7 +135,7 @@ PROMPT;
     }
 
     /**
-     * Call Groq API (fallback — openai/gpt-oss-120b).
+     * Call Groq API (fallback â€” openai/gpt-oss-120b).
      */
     private function callGroq(string $prompt): ?array
     {
@@ -148,7 +153,7 @@ PROMPT;
                 ])->timeout(25)->post('https://api.groq.com/openai/v1/chat/completions', [
                     'model' => $model,
                     'messages' => [
-                        ['role' => 'system', 'content' => 'You are a JSON-only extractor for Indian tech jobs. Return ONLY valid JSON.'],
+                        ['role' => 'system', 'content' => 'You are a JSON-only extractor for global tech and technical support jobs. Return ONLY valid JSON.'],
                         ['role' => 'user', 'content' => $prompt]
                     ],
                     'temperature' => 0.1,
@@ -201,7 +206,7 @@ PROMPT;
     }
 
     /**
-     * Sanitize parsed result — replace any remaining placeholders with rich defaults.
+     * Sanitize parsed result â€” replace any remaining placeholders with rich defaults.
      */
     private function sanitizeResult(array $result, string $jobTitle, string $location): array
     {
@@ -215,14 +220,14 @@ PROMPT;
 
         // Ensure critical fields exist
         $defaults = [
-            'rolesAndResponsibilities' => "Design and develop software solutions for {$jobTitle}\nWrite clean, maintainable, and efficient code\nCollaborate with cross-functional product and engineering teams\nParticipate in code reviews and architectural discussions",
-            'requirements' => "B.Tech/B.E./MCA in Computer Science, IT, or related technical field\nStrong problem-solving and analytical abilities\nSolid foundation in data structures, algorithms, and software design\nGood communication and teamwork skills",
-            'niceToHave' => "Experience with cloud platforms (AWS, GCP, Azure)\nFamiliarity with CI/CD and containerization tools (Docker, Kubernetes)\nActive GitHub profile or personal projects",
-            'eligibility' => 'B.Tech / B.E. / MCA / M.Tech, 2023 - 2026 batches',
-            'estimatedPayRange' => '5-10 LPA',
-            'jobRoleCategory' => 'fresher',
+            'rolesAndResponsibilities' => "Design, support, and troubleshoot technical solutions for {$jobTitle}\nWrite clean, maintainable, and efficient solutions\nCollaborate with cross-functional product, customer, and engineering teams\nParticipate in reviews, documentation, and issue resolution",
+            'requirements' => "Bachelor's degree in Computer Science, IT, or equivalent practical experience\nStrong problem-solving, debugging, and analytical abilities\nSolid foundation in technical systems, APIs, and troubleshooting\nClear written and verbal communication skills",
+            'niceToHave' => "Experience with cloud platforms (AWS, GCP, Azure)\nFamiliarity with CI/CD, scripting, or ticketing tools\nActive GitHub profile, internships, or personal projects",
+            'eligibility' => "Bachelor's degree in Computer Science, IT, or equivalent practical experience (0-3 years)",
+            'estimatedPayRange' => 'Competitive / Remote Standard',
+            'jobRoleCategory' => 'entry-level',
             'eligibleBatches' => '2023, 2024, 2025, 2026',
-            'jobDescription' => "Exciting opportunity for {$jobTitle} in {$location}. Join a forward-thinking engineering team building scalable, high-performance applications.",
+            'jobDescription' => "Exciting opportunity for {$jobTitle} ({$location}). Join a collaborative global team building and supporting scalable technology products.",
             'seoTitle' => explode(' ', $jobTitle)[0] ?? 'Tech Company',
             'companyType' => 'Product-Based',
         ];
@@ -242,14 +247,14 @@ PROMPT;
     private function generateFallback(string $field, string $jobTitle, string $location): string
     {
         return match ($field) {
-            'rolesAndResponsibilities' => "Develop and maintain robust features for {$jobTitle}\nWrite well-tested, clean code adhering to best industry practices\nWork with QA and DevOps to ensure seamless deployments\nTroubleshoot and resolve production issues promptly",
-            'requirements' => "Bachelor's/Master's degree in Computer Science, Engineering, or related field\nProficiency in modern programming languages\nUnderstanding of database design and RESTful APIs\nStrong debugging and problem-solving skills",
-            'niceToHave' => "Prior internship or hands-on project experience\nKnowledge of modern frameworks and tools\nContributions to open-source software",
-            'eligibility' => 'B.Tech / M.Tech / MCA / BCA, 2023 - 2026 passouts',
-            'estimatedPayRange' => '4-9 LPA',
-            'jobRoleCategory' => 'fresher',
+            'rolesAndResponsibilities' => "Deliver reliable technical solutions and support for {$jobTitle}\nInvestigate, reproduce, and resolve technical or customer issues\nCollaborate with engineering and QA teams to improve product quality\nDocument troubleshooting guides and best practices",
+            'requirements' => "Bachelor's degree in Computer Science, Engineering, IT, or related field\nProficiency in modern web/software tools and troubleshooting\nUnderstanding of databases, APIs, and networking fundamentals\nStrong debugging and communication skills",
+            'niceToHave' => "Prior internship or hands-on project experience\nKnowledge of modern frameworks, cloud, or support tooling\nContributions to open-source software",
+            'eligibility' => "Bachelor's degree in Computer Science, IT, or equivalent experience (0-3 years)",
+            'estimatedPayRange' => 'Competitive / Remote Standard',
+            'jobRoleCategory' => 'entry-level',
             'eligibleBatches' => '2023, 2024, 2025, 2026',
-            'jobDescription' => "Join as {$jobTitle} in {$location}. Be part of a dynamic team driving innovation and engineering excellence.",
+            'jobDescription' => "Join as {$jobTitle} ({$location}). Be part of a distributed team driving innovation and customer success.",
             'seoTitle' => explode(' ', $jobTitle)[0] ?? 'Tech Company',
             'companyType' => 'Product-Based',
             default => 'Available on company careers page',

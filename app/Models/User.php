@@ -34,6 +34,15 @@ class User extends Authenticatable
         'is_pro',
         'pro_expires_at',
         'ai_credits',
+        // Moderation. `is_active` was missing from this list, so every admin
+        // attempt to suspend an account was silently discarded by Eloquent's
+        // mass-assignment guard — the button reported success and changed nothing.
+        'is_active',
+        'suspended_at',
+        'suspended_reason',
+        'suspended_by',
+        'last_seen_at',
+        'last_ip',
     ];
 
     protected $hidden = [
@@ -44,6 +53,9 @@ class User extends Authenticatable
     protected $casts = [
         'is_employer'               => 'boolean',
         'is_pro'                    => 'boolean',
+        'is_active'                 => 'boolean',
+        'suspended_at'              => 'datetime',
+        'last_seen_at'              => 'datetime',
         'skills'                    => 'array',
         'work_experience'           => 'array',
         'education'                 => 'array',
@@ -179,6 +191,21 @@ class User extends Authenticatable
             }
         }
         return trim($text);
+    }
+
+    /**
+     * A suspended account. Treated as suspended when the flag is explicitly
+     * false — NULL means "never set", which is every pre-existing row and must
+     * not lock legitimate users out.
+     */
+    public function isSuspended(): bool
+    {
+        return $this->is_active === false;
+    }
+
+    public function activities()
+    {
+        return $this->hasMany(UserActivity::class, 'user_id');
     }
 
     public function applicationTracker()

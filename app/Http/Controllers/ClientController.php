@@ -177,6 +177,37 @@ class ClientController extends Controller
         });
     }
 
+    /*
+     * 6. Trust and eligibility filters.
+     *
+     * Every candidate interviewed said the same two things: "fresher" roles
+     * keep demanding experience they cannot have, and some postings turn out
+     * to be scams. These two filters answer both from data we now store.
+     */
+    if ($request->boolean('fresherFriendly')) {
+        $query->fresherFriendly();
+    }
+
+    if ($request->boolean('verifiedOnly')) {
+        $query->verified();
+    }
+
+    /*
+     * Roles a candidate can take from anywhere. Excludes region-locked remote
+     * on purpose — "Remote — US only" is not an opportunity for a visitor
+     * outside the US, and listing it as remote wastes their application.
+     */
+    if ($request->boolean('remoteGlobalOnly')) {
+        $query->remoteGlobal();
+    } elseif ($request->boolean('remoteOnly')) {
+        $query->anyRemote();
+    }
+
+    // Hide roles that would auto-reject this candidate on years of experience.
+    if ($request->filled('maxExperienceYears')) {
+        $query->withinExperience((int) $request->input('maxExperienceYears'));
+    }
+
     // Use built-in pagination (10 jobs per page)
     $perPage = 10;
     $jobs = $query->orderBy('created_at', 'desc')->paginate($perPage);
@@ -187,7 +218,11 @@ class ClientController extends Controller
         'jobs' => $jobs->items(),
         'total' => $jobs->total(),
         'page' => $jobs->currentPage(),
-        'totalPages' => $jobs->lastPage()
+        'totalPages' => $jobs->lastPage(),
+        'filters_applied' => [
+            'fresher_friendly' => $request->boolean('fresherFriendly'),
+            'verified_only'    => $request->boolean('verifiedOnly'),
+        ],
     ]);
 }
 
